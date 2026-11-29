@@ -137,23 +137,111 @@ Choose **Kata (Docker)** or **Firecracker** when creating a sandbox. The API acc
 `type: "KATA" | "FIRECRACKER"`, defaulting to Kata. Both types can coexist;
 existing sandboxes retain their provider. Firecracker requires 1 or 2 whole vCPUs.
 
-The Firecracker backend uses a local Linux host manager, jailer, a read-only
-ext4 rootfs and a guest supervisor over vsock. Model credentials stay on the
-worker. Approved HTTP/HTTPS egress uses a per-VM allowlist proxy over vsock;
-there is no guest NIC or host firewall modification. Its 256 MB workspace
-survives stop/start and is deleted on sandbox destruction.
+#### Kata sandbox: Docker-managed container inside a VM
 
-See [Firecracker setup, lifecycle and verification](docs/firecracker-runtime.md).
-The existing Docker + Kata setup remains available. Apply the sandbox type schema
-change separately; builds, startup and smoke tests do not change the database.
+```mermaid
+flowchart TB
+  subgraph KataHost["Ubuntu / Linux host"]
+    direction TB
+    KDocker["Docker Engine"] --> KContainerd["containerd"]
+    KContainerd --> KShim["Kata shim"]
+    KShim -->|"launches and manages"| KQemu["QEMU process ? uses host KVM"]
+    subgraph KataVM["Kata VM ? guest Linux kernel"]
+      direction TB
+      KGuest["Kata guest agent"]
+      subgraph KataContainer["Docker-managed container ? user 1000"]
+        KRunner["agent-runner.mjs ? our AI agent"]
+        KHelpers["helper.mjs / filesystem.py"]
+        KWorkspace["/workspace ? temporary memory filesystem"]
+      end
+      KGuest -->|"starts processes"| KRunner
+      KGuest -->|"starts processes"| KHelpers
+    end
+    KQemu -->|"runs the VM"| KGuest
+    KShim <-->|"vsock ? container operations and process streams"| KGuest
+  end
+  KBackend["ZLayer API / worker"] -->|"Docker API ? /run/zlayer-docker.sock"| KDocker
+```
+
+Docker Engine and containerd run on the host. The Kata shim manages QEMU and
+communicates with the Kata guest agent over vsock. QEMU uses the host's KVM
+facility to run the guest Linux kernel. The guest agent starts container
+processes; it is separate from our AI agent runner. There is no Docker daemon
+inside the guest.
+
+ZLayer launches the runner and helpers through Docker exec and exchanges data
+through their input/output streams. The container has a read-only root filesystem
+and temporary writable directories. Approved network access goes through the
+restricted egress proxy. See [Kata setup](docs/kata-runtime.md).
+
+#### Firecracker sandbox: agent processes directly inside a microVM
+
+```mermaid
+flowchart TB
+  subgraph FHost["Ubuntu / Linux host"]
+    direction TB
+    FManager["ZLayer Firecracker host service"]
+    FJailer["Jailer ? restricts the host process"]
+    FVmm["Firecracker process ? uses host KVM"]
+    FManager -->|"launches through"| FJailer
+    FJailer -->|"starts restricted process"| FVmm
+    FManager -->|"REST over per-VM api.sock ? configuration / lifecycle"| FVmm
+    subgraph FVM["Firecracker microVM ? guest Linux kernel"]
+      direction TB
+      FInit["init.sh ? mounts filesystems"]
+      FSupervisor["guest-supervisor.py"]
+      FInit -->|"starts"| FSupervisor
+      subgraph FProcesses["Guest processes ? user 1000"]
+        FRunner["agent-runner.mjs ? our AI agent"]
+        FHelpers["helper.mjs / filesystem.py"]
+      end
+      FSupervisor -->|"starts"| FRunner
+      FSupervisor -->|"starts"| FHelpers
+      FStorage["Read-only rootfs.ext4 + writable /workspace disk"]
+    end
+    FVmm -->|"runs the VM"| FInit
+    FManager <-->|"vsock ? requests / process streams / results"| FSupervisor
+  end
+  FBackend["ZLayer API / worker"] -->|"HTTP / upgraded streams over manager.sock"| FManager
+```
+
+The local host service creates disks and resource limits, launches Firecracker
+through Jailer, and configures the VM through Firecracker's Unix-socket REST API.
+Jailer isolates the host process; application messages travel through the host
+service and vsock. Firecracker uses KVM to execute the guest.
+
+Inside the VM, `init.sh` prepares the filesystems and starts the guest supervisor.
+The supervisor launches the runner and helpers as user `1000`. These are guest
+processes, without a Docker-managed container. Approved HTTP/HTTPS egress uses a
+per-VM allowlist proxy over vsock; there is no guest NIC or host firewall
+modification. The 256 MB workspace survives stop/start and is deleted on sandbox
+destruction. See [Firecracker setup, lifecycle and verification](docs/firecracker-runtime.md).
+
+#### Shared agent communication
+
+In both types, the agent loop runs inside the sandbox and the worker handles
+model API calls with credentials kept outside the guest. The runner requests
+`model.generate` and `tool.invoke` over `agentChannel`; the worker validates tool
+calls, permissions, session approval mode and execution budgets before dispatching
+an operation. Tool results return to the runner, which continues the conversation
+until completion or a limit. Docker exec carries this channel for Kata; the host
+service and guest supervisor carry it over vsock for Firecracker.
 
 ### Sandbox Image and Helper Processes
 
 The [Dockerfile](packages/sandbox/image/Dockerfile) builds the agent bundle with
 Bun, then copies it into a Node 22 Debian image containing Python, Chromium and
 the MCP client SDK. The build excludes `.env` files. `tini` supervises processes,
-and `sleep infinity` keeps the sandbox available for Docker exec requests.
+and `sleep infinity` keeps Kata containers available for Docker exec requests.
 Kata is installed on the Docker host; it is not installed inside this image.
+
+The [Firecracker Dockerfile](packages/sandbox/image/firecracker/Dockerfile)
+extends the shared image with `init.sh` and `guest-supervisor.py`.
+[`build-firecracker-rootfs.sh`](scripts/build-firecracker-rootfs.sh) builds and
+exports that image into an ext4 root filesystem. Docker is a build tool for this
+path; the running microVM is managed directly by the Firecracker host service.
+`init.sh` runs on each VM boot, while the rootfs build script runs when producing
+new guest artifacts.
 
 | Process inside the sandbox            | Purpose                                                                  |
 | ------------------------------------- | ------------------------------------------------------------------------ |
