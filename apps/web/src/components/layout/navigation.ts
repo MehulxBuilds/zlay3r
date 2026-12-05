@@ -38,7 +38,7 @@ export const navigation = [
       { section: "activity", label: "Activity", icon: Activity },
       { section: "keys", label: "API keys", icon: KeyRound, admin: true },
       { section: "mcp", label: "MCP connections", icon: Plug, admin: true },
-      { section: "audit", label: "Audit log", icon: ScrollText, admin: true },
+      // { section: "audit", label: "Audit log", icon: ScrollText, admin: true },
       { section: "settings", label: "Settings", icon: Settings2, admin: true },
     ],
   },
