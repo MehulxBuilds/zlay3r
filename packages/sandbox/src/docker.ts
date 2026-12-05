@@ -195,6 +195,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       Labels: { "zlayer.managed": "true", "zlayer.instance": env.INSTANCE_ID },
     });
     let proxyId: string | undefined;
+    let proxyAddress: string | undefined;
     if (input.approvedHosts?.length) {
       try {
         const proxy = await this.docker.createContainer({
@@ -228,6 +229,9 @@ export class DockerSandboxProvider implements SandboxProvider {
           EndpointConfig: { Aliases: ["egress"] },
         });
         await proxy.start();
+        const info = await proxy.inspect();
+        proxyAddress = info.NetworkSettings.Networks[networkName]?.IPAddress;
+        if (!proxyAddress) throw new Error("EGRESS_ADDRESS_UNAVAILABLE");
       } catch (error) {
         if (proxyId)
           await this.docker.getContainer(proxyId).remove({ force: true });
@@ -266,6 +270,8 @@ export class DockerSandboxProvider implements SandboxProvider {
           PidsLimit: 128,
           NetworkMode: proxyId ? networkName : "none",
           Dns: ["127.0.0.1"],
+          // Kata cannot use Docker's embedded DNS inside its guest VM.
+          ExtraHosts: proxyAddress ? [`egress:${proxyAddress}`] : [],
           ReadonlyRootfs: true,
           CapDrop: ["ALL"],
           SecurityOpt: [
